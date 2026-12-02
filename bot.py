@@ -274,7 +274,7 @@ def completion_text(gifticon: Gifticon) -> str:
 
 def build_use_keyboard(gifticon: Gifticon) -> InlineKeyboardMarkup:
     """Inline keyboard with a single use button, reflecting the used state."""
-    label = "✅ 완료됨" if gifticon.status == "used" else "✅ 사용 완료"
+    label = "✅ 완료됨" if gifticon.status == "used" else "사용"
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton(label, callback_data=f"use:{gifticon.source_message_id}")]]
     )
@@ -484,7 +484,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(
             "기프티콘 보관 봇입니다. 사용 방에 올린 사진·파일·텍스트를 이력 방에 자동 보관합니다.\n\n"
             "사용할 기프티콘에 답장: !사용 또는 '사용'이 포함된 답장\n"
-            "또는 완료 메시지의 '✅ 사용 완료' 버튼을 탭하세요 (답장·타이핑 불필요)\n"
+            "또는 완료 메시지의 '사용' 버튼을 탭하세요 (답장·타이핑 불필요)\n"
             "사용 방 원본이나 이력 방 보관본에 답장: !복구\n"
             "!미사용 / !유효기간순 / !이름순 / !목록 / !검색 <단어> / !사용완료\n"
             "!임박 [일수] / !만료 / !삭제 / !사용완료삭제 확인 / !초기화 확인\n\n"

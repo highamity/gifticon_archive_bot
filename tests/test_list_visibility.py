@@ -449,7 +449,7 @@ class ListVisibilityTests(unittest.TestCase):
         kwargs = bot.edit_message_text.await_args.kwargs
         self.assertEqual(kwargs["message_id"], 900)
         button = kwargs["reply_markup"].inline_keyboard[0][0]
-        self.assertEqual(button.text, "✅ 사용 완료")
+        self.assertEqual(button.text, "사용")
 
     def test_refresh_ack_message_skips_without_ack_id(self) -> None:
         item = Gifticon(
@@ -493,7 +493,7 @@ class ListVisibilityTests(unittest.TestCase):
         self.assertEqual(len(msg.sent), 1)
         self.assertIn("보관했습니다", msg.sent[0][0])
         button = msg.sent[0][1]["reply_markup"].inline_keyboard[0][0]
-        self.assertEqual(button.text, "✅ 사용 완료")
+        self.assertEqual(button.text, "사용")
         set_ack.assert_awaited_once_with(101, 901)
 
 
