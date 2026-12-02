@@ -19,6 +19,9 @@ class Gifticon:
     used_by: str | None
     used_at: str | None
     expiry_date: str | None
+    # The bot's own completion message in the active chat ("보관했습니다").
+    # Stored so later edits (metadata/use) can refresh it in place.
+    ack_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,8 @@ class GifticonStore:
                     conn.execute("ALTER TABLE gifticons ADD COLUMN expiry_date TEXT")
                 if "title" not in columns:
                     conn.execute("ALTER TABLE gifticons ADD COLUMN title TEXT")
+                if "ack_message_id" not in columns:
+                    conn.execute("ALTER TABLE gifticons ADD COLUMN ack_message_id INTEGER")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS expiry_notifications (
@@ -102,12 +107,24 @@ class GifticonStore:
                 conn.close()
 
     async def add(
-        self, source_id: int, archive_id: int, description: str, expiry_date: str | None = None
+        self,
+        source_id: int,
+        archive_id: int,
+        description: str,
+        expiry_date: str | None = None,
+        ack_message_id: int | None = None,
     ) -> None:
-        await asyncio.to_thread(self._add_sync, source_id, archive_id, description, expiry_date)
+        await asyncio.to_thread(
+            self._add_sync, source_id, archive_id, description, expiry_date, ack_message_id
+        )
 
     def _add_sync(
-        self, source_id: int, archive_id: int, description: str, expiry_date: str | None
+        self,
+        source_id: int,
+        archive_id: int,
+        description: str,
+        expiry_date: str | None,
+        ack_message_id: int | None,
     ) -> None:
         with self._lock:
             conn = self._connect()
@@ -115,14 +132,15 @@ class GifticonStore:
                 conn.execute(
                     """
                     INSERT INTO gifticons
-                        (source_message_id, archive_message_id, description, expiry_date)
-                    VALUES (?, ?, ?, ?)
+                        (source_message_id, archive_message_id, description, expiry_date, ack_message_id)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(source_message_id) DO UPDATE SET
                         archive_message_id = excluded.archive_message_id,
                         description = excluded.description,
-                        expiry_date = excluded.expiry_date
+                        expiry_date = excluded.expiry_date,
+                        ack_message_id = excluded.ack_message_id
                     """,
-                    (source_id, archive_id, description, expiry_date),
+                    (source_id, archive_id, description, expiry_date, ack_message_id),
                 )
                 conn.commit()
             finally:
@@ -429,4 +447,7 @@ class GifticonStore:
             used_by=str(row["used_by"]) if row["used_by"] else None,
             used_at=str(row["used_at"]) if row["used_at"] else None,
             expiry_date=str(row["expiry_date"]) if row["expiry_date"] else None,
+            ack_message_id=int(row["ack_message_id"])
+            if "ack_message_id" in row.keys() and row["ack_message_id"]
+            else None,
         )

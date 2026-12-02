@@ -2,6 +2,12 @@
 
 본 문서는 `gifticon_archive_bot` 프로젝트를 분석, 수정, 확장 또는 유지보수하는 AI 에이전트와 개발자를 위한 기술 명세서 및 가이드라인입니다.
 
+> [!IMPORTANT]
+> **이 봇은 NAS(QNAP)에서 컨테이너로 실행되며, Git 저장소(`https://github.com/highamity/gifticon_archive_bot.git`)를 통해 동기화됩니다.**
+> 따라서 로컬에서 코드를 수정·검증한 뒤 **반드시 `git commit` + `git push origin main`까지 완료해야 NAS에 반영됩니다.** 커밋·푸시하지 않으면 NAS 컨테이너는 옛 코드를 계속 실행합니다.
+> - "수정한 내용이 NAS에 반영되지 않았다"는 원인의 **첫 번째 후보는 푸시 누락**입니다. 코드 로직을 의심하기 전에 `git log --oneline -1`로 푸시 여부를 먼저 확인하세요.
+> - NAS 반영 절차: `git pull` → `docker build` → `docker stop/rm` → `docker run`(DB는 `/data` 볼륨으로 유지). 재시작 후 하단 키보드가 옛날 것이면 사용 방에서 `/start` 1회로 갱신됩니다.
+
 ---
 
 ## 1. 프로젝트 개요 (Overview)
@@ -111,6 +117,7 @@ gifticon_archive_bot/
 | `used_at` | TEXT | NULLABLE | 사용 완료 처리 일시 (`datetime('now')`) |
 | `created_at` | TEXT | NOT NULL DEFAULT (datetime('now')) | 보관 생성 일시 |
 | `expiry_date` | TEXT | NULLABLE | 추출된 유효기간 (`YYYY-MM-DD` 형식) |
+| `ack_message_id` | INTEGER | NULLABLE | 사용 방의 완료 메시지(봇이 보낸 "보관했습니다") ID. 수정·사용 시 in-place 갱신 대상 |
 
 #### `expiry_notifications` 테이블
 | 컬럼명 | 타입 | 제약 조건 | 설명 |
@@ -132,7 +139,7 @@ gifticon_archive_bot/
 |---|---|---|
 | `/start`, `/help` | 공통 | 사용 설명 안내 메시지 출력 |
 | `/chatid` | 공통 | 현재 채팅방의 ID 출력 (초기 설정 시 활용) |
-| `!사용` | 사용 방 | **반드시 기프티콘 메시지에 답장** 형태로 입력. 또는 답장 메시지에 `사용` 단어가 포함되어도 동작. DB를 `used`로 기록하고 이력 방에 로그 전송(원본 메시지 ID 대신 '원본 열기' 링크). 사용 방 원본 메시지는 삭제하지 않음. |
+| `!사용` | 사용 방 | 세 가지 방식: (1) 기프티콘 메시지에 답장 후 `!사용`/`사용` 텍스트, (2) 완료 메시지의 **인라인 "✅ 사용 완료" 버튼 탭**(답장·타이핑 불필요), (3) 버튼 탭 시 `use:{source_id}` 콜백. DB를 `used`로 기록, 이력 방 로그 전송('원본 열기' 링크), 완료 메시지를 "✅ 완료됨"으로 갱신. 원본 메시지는 삭제하지 않음. |
 | `!복구` | 공통 | 사용 완료 항목에 답장해 **미사용**으로 되돌림. 사용 방 원본에 답장하면 DB 상태만 복원(삭제·재전송 없음). 이력 방 보관본에 답장하면 원본이 남아 있을 때는 상태만 복원하고, 원본이 없을 때(구버전 기록)만 `copy_message`로 사용 방에 재전송. 이력 방에 로그 전송. |
 | `!목록` | 공통 | 전체 기프티콘(사용/미사용) 목록 조회 (최대 50건) |
 | `!미사용` | 공통 | 미사용(`available`) 상태인 기프티콘만 조회 (최신 등록순) |
@@ -147,6 +154,9 @@ gifticon_archive_bot/
 
 > [!NOTE]
 > 모바일 사용성을 위해 한 줄 크기의 슬림 고정 키보드(`MAIN_KEYBOARD`: `[!미사용]`, `[!유효기간순]`, `[!이름순]`) 및 텔레그램 공식 메뉴(`set_my_commands`)가 상시 제공됩니다.
+
+> [!NOTE]
+> 기프티콘 수신 시 즉시 "⏳ 인식 중…" placeholder를 전송해 순서를 보장하고, OCR 완료 후 그 메시지를 `edit_message_text`로 인식 결과 + 인라인 "✅ 사용 완료" 버튼으로 교체합니다(D2 방식). `ack_message_id`에 저장된 이 메시지는 제목·유효기간 수정 및 사용 처리 시에도 in-place로 갱신됩니다. 인라인 버튼은 삭제와 달리 48시간 제한이 없습니다.
 
 ---
 
@@ -194,6 +204,9 @@ python -m unittest discover -s tests
 ```
 
 신규 비즈니스 로직이나 DB 함수를 추가한 경우, `tests/test_storage.py` 또는 새로운 테스트 파일을 작성하여 검증해야 합니다.
+
+> [!IMPORTANT]
+> 검증(컴파일·테스트) 통과 후 **반드시 `git commit` + `git push origin main`까지 수행**해야 NAS 컨테이너에 반영됩니다. 푸시 누락은 "NAS에 변경이 반영 안 됨"의 가장 흔한 원인이므로, 작업 완료 시 푸시 여부를 항상 확인하십시오.
 
 ### 7.3 보안 주의사항
 - 실제 토큰(`TELEGRAM_BOT_TOKEN`), 채팅 ID, 개인 기프티콘 정보가 포함된 `.db` 파일 및 `.env` 파일은 절대 Git 커밋에 포함시키지 마십시오.

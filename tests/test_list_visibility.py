@@ -14,8 +14,10 @@ try:
         is_compact_metadata_update_request,
         is_use_request,
         mark_as_used,
+        refresh_ack_message,
         restore_gifticon,
         show_list,
+        use_from_callback,
     )
 except ModuleNotFoundError as error:
     BOT_IMPORT_ERROR = str(error)
@@ -336,7 +338,6 @@ class ListVisibilityTests(unittest.TestCase):
         self.assertLess(later_idx, unknown_idx)
 
     def test_name_sort_alphabetical(self) -> None:
-        # 가나다순: 가온 < 나래 < 다솜
         records = [
             Gifticon(1, 101, "나래마트 3천원권", "나래마트 3천원권", "available", None, None, "2026-10-01"),
             Gifticon(2, 102, "가온카페 아메리카노", "가온카페 아메리카노", "available", None, None, "2026-09-01"),
@@ -359,6 +360,105 @@ class ListVisibilityTests(unittest.TestCase):
         self.assertIn("3. 다솜베이커리", text)
         self.assertLess(text.index("1. 가온카페"), text.index("2. 나래마트"))
         self.assertLess(text.index("2. 나래마트"), text.index("3. 다솜베이커리"))
+
+    def test_use_callback_marks_used_and_updates_button(self) -> None:
+        class DummyUser:
+            full_name = "홍길동"
+            username = "hong"
+
+        class DummyQuery:
+            data = "use:101"
+            from_user = DummyUser()
+
+            def __init__(self):
+                self.answers = []
+                self.edits = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+            async def edit_message_text(self, text, **kwargs):
+                self.edits.append((text, kwargs))
+
+        class DummyBot:
+            def __init__(self):
+                self.sent = []
+
+            async def send_message(self, chat_id, text, **kwargs):
+                self.sent.append((chat_id, text))
+
+        item = Gifticon(
+            101, 1, "스타벅스 카페아메리카노", "스타벅스 카페아메리카노",
+            "available", None, None, "2026-09-14", 900,
+        )
+        query = DummyQuery()
+        context = type("C", (), {"bot": DummyBot()})()
+
+        with patch("bot.STORE.get_by_source", new=AsyncMock(return_value=item)), \
+             patch("bot.STORE.mark_used", new=AsyncMock(return_value=True)) as mark_used:
+            asyncio.run(use_from_callback(query, context, 101))
+
+        mark_used.assert_awaited_once_with(101, "홍길동")
+        self.assertEqual(query.answers, ["사용 처리했습니다."])
+        self.assertEqual(len(context.bot.sent), 1)
+        # The completion message is edited to the disabled "완료됨" state.
+        self.assertEqual(len(query.edits), 1)
+        edited_text, edited_kwargs = query.edits[0]
+        self.assertIn("보관했습니다", edited_text)
+        button = edited_kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.text, "✅ 완료됨")
+
+    def test_use_callback_ignores_already_used(self) -> None:
+        class DummyQuery:
+            data = "use:101"
+            from_user = type("U", (), {"full_name": "홍길동", "username": "hong"})()
+
+            def __init__(self):
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+            async def edit_message_text(self, text, **kwargs):
+                pass
+
+        item = Gifticon(
+            101, 1, "스타벅스", "스타벅스", "used", "홍길동", None, "2026-09-14", 900,
+        )
+        query = DummyQuery()
+        context = type("C", (), {"bot": type("B", (), {"send_message": AsyncMock()})()})()
+
+        with patch("bot.STORE.get_by_source", new=AsyncMock(return_value=item)), \
+             patch("bot.STORE.mark_used", new=AsyncMock(return_value=True)) as mark_used:
+            asyncio.run(use_from_callback(query, context, 101))
+
+        mark_used.assert_not_awaited()
+        self.assertIn("이미 사용 처리된 기프티콘입니다.", query.answers[0])
+
+    def test_refresh_ack_message_edits_stored_message(self) -> None:
+        item = Gifticon(
+            101, 1, "스타벅스 카페아메리카노", "스타벅스 카페아메리카노",
+            "available", None, None, "2026-09-14", 900,
+        )
+        bot = type("B", (), {"edit_message_text": AsyncMock()})()
+
+        asyncio.run(refresh_ack_message(bot, item))
+
+        bot.edit_message_text.assert_awaited_once()
+        kwargs = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(kwargs["message_id"], 900)
+        button = kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.text, "✅ 사용 완료")
+
+    def test_refresh_ack_message_skips_without_ack_id(self) -> None:
+        item = Gifticon(
+            101, 1, "스타벅스", "스타벅스", "available", None, None, "2026-09-14", None,
+        )
+        bot = type("B", (), {"edit_message_text": AsyncMock()})()
+
+        asyncio.run(refresh_ack_message(bot, item))
+
+        bot.edit_message_text.assert_not_awaited()
 
 
 if __name__ == "__main__":

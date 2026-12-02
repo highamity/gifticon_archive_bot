@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import unicodedata
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -263,6 +264,37 @@ def active_original_link(gifticon: Gifticon) -> str:
     return f'<a href="{url}">원본 열기</a>' if url else ""
 
 
+def completion_text(gifticon: Gifticon) -> str:
+    """The bot's per-gifticon completion message shown in the active chat."""
+    summary = gifticon_summary(
+        gifticon.description, gifticon_expiry(gifticon), gifticon.title
+    )
+    return f"보관했습니다\n인식 내용: {summary}"
+
+
+def build_use_keyboard(gifticon: Gifticon) -> InlineKeyboardMarkup:
+    """Inline keyboard with a single use button, reflecting the used state."""
+    label = "✅ 완료됨" if gifticon.status == "used" else "✅ 사용 완료"
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=f"use:{gifticon.source_message_id}")]]
+    )
+
+
+async def refresh_ack_message(bot, gifticon: Gifticon) -> None:
+    """Edit the stored completion message in place (text + use button)."""
+    if not gifticon.ack_message_id:
+        return
+    try:
+        await bot.edit_message_text(
+            chat_id=ACTIVE_CHAT_ID,
+            message_id=gifticon.ack_message_id,
+            text=completion_text(gifticon),
+            reply_markup=build_use_keyboard(gifticon),
+        )
+    except TelegramError:
+        logger.warning("Could not refresh completion message %s", gifticon.ack_message_id)
+
+
 def gifticon_summary(text: str, expiry: date | None = None, title: str | None = None) -> str:
     """Return a compact merchant/product summary instead of the full OCR text."""
     if title:
@@ -452,6 +484,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(
             "기프티콘 보관 봇입니다. 사용 방에 올린 사진·파일·텍스트를 이력 방에 자동 보관합니다.\n\n"
             "사용할 기프티콘에 답장: !사용 또는 '사용'이 포함된 답장\n"
+            "또는 완료 메시지의 '✅ 사용 완료' 버튼을 탭하세요 (답장·타이핑 불필요)\n"
             "사용 방 원본이나 이력 방 보관본에 답장: !복구\n"
             "!미사용 / !유효기간순 / !이름순 / !목록 / !검색 <단어> / !사용완료\n"
             "!임박 [일수] / !만료 / !삭제 / !사용완료삭제 확인 / !초기화 확인\n\n"
@@ -539,6 +572,17 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if not (msg.photo or msg.document or msg.animation or msg.video or msg.text):
         return
+
+    # Send an immediate placeholder so the user gets instant feedback and the
+    # message order is preserved even when several gifticons arrive at once.
+    # The OCR result later replaces this message in place (D2).
+    try:
+        placeholder = await msg.reply_text("⏳ 인식 중…", reply_markup=MAIN_KEYBOARD)
+    except TelegramError:
+        logger.exception("Could not send recognition placeholder for %s", msg.message_id)
+        return
+    ack_message_id = placeholder.message_id
+
     async with ARCHIVE_SEMAPHORE:
         try:
             copied = await context.bot.copy_message(
@@ -559,26 +603,29 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 copied.message_id,
                 description,
                 expiry.isoformat() if expiry else None,
+                ack_message_id,
             )
         except TelegramError:
             logger.exception("Could not archive message %s", msg.message_id)
             try:
-                await msg.reply_text("보관에 실패했습니다. 봇의 이력 방 접근 권한을 확인해 주세요.")
+                await placeholder.edit_text(
+                    "보관에 실패했습니다. 봇의 이력 방 접근 권한을 확인해 주세요."
+                )
             except TelegramError:
-                logger.exception("Could not send archive failure notice for %s", msg.message_id)
+                logger.exception("Could not update placeholder for %s", msg.message_id)
             return
 
-        # A rate-limit or transient failure while sending the acknowledgement
-        # must not make a successfully copied/OCR'd album item look failed.
-        recognized_preview = gifticon_summary(description, expiry)
+        # Replace the placeholder with the final summary + use button.
+        gifticon = await STORE.get_by_source(msg.message_id)
+        if gifticon is None:
+            return
         try:
-            await msg.reply_text(
-                "이력 방에 보관했습니다.\n\n"
-                f"인식 내용: {recognized_preview}",
-                reply_markup=MAIN_KEYBOARD,
+            await placeholder.edit_text(
+                completion_text(gifticon),
+                reply_markup=build_use_keyboard(gifticon),
             )
         except TelegramError:
-            logger.exception("Could not acknowledge archived message %s", msg.message_id)
+            logger.exception("Could not finalize completion message %s", msg.message_id)
 
 
 async def on_management_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -882,6 +929,9 @@ async def update_expiry(msg, chat_id: int, argument: str) -> None:
     if not await STORE.set_expiry(gifticon.source_message_id, expiry.isoformat() if expiry else None):
         await msg.reply_text("유효기간을 수정하지 못했습니다.")
         return
+    updated = await STORE.get_by_source(gifticon.source_message_id)
+    if updated is not None:
+        await refresh_ack_message(msg.get_bot(), updated)
     await msg.reply_text(f"유효기간을 {expiry.isoformat() if expiry else '미인식'}으로 수정했습니다.")
 
 
@@ -910,6 +960,9 @@ async def update_title(msg, chat_id: int, argument: str) -> None:
     if not await STORE.set_title(gifticon.source_message_id, title):
         await msg.reply_text("제목을 수정하지 못했습니다.")
         return
+    updated = await STORE.get_by_source(gifticon.source_message_id)
+    if updated is not None:
+        await refresh_ack_message(msg.get_bot(), updated)
     await msg.reply_text(f"목록 제목을 {title or '자동 요약'}으로 수정했습니다.")
 
 
@@ -952,6 +1005,9 @@ async def update_compact_metadata(msg, chat_id: int, raw: str) -> None:
     if not await STORE.set_title_and_expiry(gifticon.source_message_id, title, expiry_value):
         await msg.reply_text("제목과 유효기간을 수정하지 못했습니다.")
         return
+    updated = await STORE.get_by_source(gifticon.source_message_id)
+    if updated is not None:
+        await refresh_ack_message(msg.get_bot(), updated)
     if match is None:
         await msg.reply_text(f"목록 제목을 '{title}'로 수정했습니다.")
         return
@@ -991,13 +1047,19 @@ async def mark_as_used(msg, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     # The original stays in the active chat: Telegram only lets a bot
     # delete its own messages within 48h, so attempting it mostly fails.
+    await refresh_ack_message(
+        context.bot, replace(gifticon, status="used", used_by=used_by)
+    )
     await msg.reply_text(f"사용 처리했습니다: {label}")
 
 
 async def handle_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle the inline buttons created by show_delete_list."""
+    """Handle inline buttons: delete picks and the per-gifticon use button."""
     query = update.callback_query
     if query is None or query.message is None:
+        return
+    if query.data and query.data.startswith("use:"):
+        await use_from_callback(query, context, int(query.data.split(":", 1)[1]))
         return
     if query.data and query.data.startswith("delete_pick:"):
         source_id = int(query.data.split(":", 1)[1])
@@ -1006,6 +1068,43 @@ async def handle_delete_callback(update: Update, context: ContextTypes.DEFAULT_T
     if query.data == "delete_cancel":
         await query.answer("삭제를 취소했습니다.")
         await query.edit_message_text("❌ 삭제가 취소되었습니다.")
+
+
+async def use_from_callback(query, context: ContextTypes.DEFAULT_TYPE, source_id: int) -> None:
+    """Mark a gifticon used from the completion message's inline button."""
+    gifticon = await STORE.get_by_source(source_id)
+    if gifticon is None:
+        await query.answer("이미 삭제되었거나 찾을 수 없는 기프티콘입니다.", show_alert=True)
+        return
+    if gifticon.status == "used":
+        await query.answer("이미 사용 처리된 기프티콘입니다.")
+        return
+    used_by = _actor_name(query.from_user)
+    if not await STORE.mark_used(source_id, used_by):
+        await query.answer("이미 처리되었거나 찾을 수 없는 기프티콘입니다.")
+        return
+
+    label = gifticon_label(gifticon)
+    original_link = active_original_link(gifticon)
+    link_note = f" · {original_link}" if original_link else ""
+    try:
+        await context.bot.send_message(
+            ARCHIVE_CHAT_ID,
+            f"사용 완료: {html.escape(label)}\n처리자: {html.escape(used_by)}{link_note}",
+            parse_mode=ParseMode.HTML,
+            **no_preview_kwargs(),
+        )
+    except TelegramError:
+        logger.exception("Could not send use log for %s", source_id)
+
+    await query.answer("사용 처리했습니다.")
+    try:
+        await query.edit_message_text(
+            completion_text(gifticon),
+            reply_markup=build_use_keyboard(replace(gifticon, status="used", used_by=used_by)),
+        )
+    except TelegramError:
+        logger.warning("Could not update completion message %s", source_id)
 
 
 async def _original_message_exists(context: ContextTypes.DEFAULT_TYPE, source_id: int) -> bool:
