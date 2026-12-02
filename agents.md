@@ -54,6 +54,7 @@
    - `ACTIVE_CHAT_ID`에서 온 경우만 이력 방(`ARCHIVE_CHAT_ID`)으로 `copy_message` 수행.
    - OCR 처리 및 만료일 파싱 후 DB에 `available` 상태로 등록.
    - 수신 즉시 "⏳ 인식 중…" placeholder를 전송하고 OCR 완료 후 in-place 편집(D2). `concurrent_updates(8)`로 핸들러를 동시 시작시켜 여러 장을 연속 전송해도 placeholder가 즉시 전송되며, 무거운 OCR·복사는 `ARCHIVE_SEMAPHORE(1)`/`OCR_SEMAPHORE(1)`로 직렬화된다.
+   - 마지막으로 조회한 목록은 `ui_state`에 저장되어, 사용·복구·삭제·수정·신규 등록 시 새 메시지 없이 `refresh_list()`가 해당 메시지를 in-place 편집한다. 등록 배치는 `_ARCHIVE_INFLIGHT`가 0이 된 뒤 1.5초 후 1회 갱신한다.
 
 ### 2.3 OCR 및 텍스트 파싱 파이프라인
 
@@ -127,10 +128,20 @@ gifticon_archive_bot/
 | `notice_date` | TEXT | NOT NULL | 알림 발송 일자 (`YYYY-MM-DD`) |
 | **기본키** | PRIMARY KEY (`source_message_id`, `notice_date`) | 일별 중복 알림 방지 |
 
+#### `ui_state` 테이블
+| 컬럼명 | 타입 | 제약 조건 | 설명 |
+|---|---|---|---|
+| `chat_id` | INTEGER | PRIMARY KEY | 채팅방 ID (사용 방/이력 방 각각) |
+| `list_message_id` | INTEGER | NULLABLE | 마지막으로 조회한 목록 메시지 ID. 데이터 변경 시 이 메시지를 in-place 편집 |
+| `list_mode` | TEXT | NOT NULL DEFAULT 'created' | 목록 종류 (`created`, `expiry`, `name`, `search`, `used`) |
+| `list_query` | TEXT | NOT NULL DEFAULT '' | `search` 모드의 검색어 |
+| `auto_refresh` | INTEGER | NOT NULL DEFAULT 1 | `!자동갱신` on/off |
+| `updated_at` | TEXT | NOT NULL DEFAULT (datetime('now')) | 마지막 갱신 시각 |
+
 ### 4.2 스레드 안전성 및 비동기 처리
 - SQLite 연결은 `check_same_thread=False`로 열리며, 모든 동기 작업은 `threading.Lock()`을 통과합니다.
 - `bot.py` 비동기 루프와의 통합을 위해 `asyncio.to_thread`를 사용하여 동기 DB I/O가 이벤트 루프를 블로킹하지 않도록 설계되었습니다.
-- `_init_db()`는 `PRAGMA table_info`를 확인하여 기존 구버전 DB에 `expiry_date` 컬럼이 없으면 자동으로 `ALTER TABLE`을 수행하는 하위 호환 마이그레이션 로직을 갖추고 있습니다.
+- `_init_db()`는 `PRAGMA table_info`를 확인하여 기존 구버전 DB에 `expiry_date` 컬럼이 없으면 자동으로 `ALTER TABLE`을 수행하는 하위 호환 마이그레이션 로직을 갖추고 있습니다. 새 테이블은 `CREATE TABLE IF NOT EXISTS`로 생성되므로 기존 DB에도 자동 적용됩니다.
 
 ---
 
@@ -146,6 +157,7 @@ gifticon_archive_bot/
 | `!미사용` | 공통 | 미사용(`available`) 상태인 기프티콘만 조회 (최신 등록순) |
 | `!유효기간순` | 공통 | 미사용 기프티콘 전체를 유효기간 오름차순으로 조회. 유효기간 미인식 항목은 맨 뒤 |
 | `!이름순` | 공통 | 미사용 기프티콘 전체를 표시 요약 문자열 기준 가나다순으로 조회 |
+| `!자동갱신 on/off` | 공통 | 마지막으로 조회한 목록 메시지를 데이터 변경 시 in-place 편집할지 설정 (기본 켜짐). 수동 목록 명령은 항상 새 메시지를 보내고 추적 대상이 됨 |
 | `!검색 <키워드>` | 공통 | `description` 필드 LIKE 검색 |
 | `!임박 [일수]` | 공통 | 지정 일수(기본값 30일) 이내 만료 예정인 미사용 기프티콘 조회 |
 | `!만료` | 공통 | 이미 유효기간이 지난 미사용 기프티콘 조회 |
@@ -159,6 +171,12 @@ gifticon_archive_bot/
 > [!NOTE]
 > 기프티콘 수신 시 즉시 "⏳ 인식 중…" placeholder를 전송해 순서를 보장하고, OCR 완료 후 그 메시지를 `edit_message_text`로 인식 결과 + 인라인 "사용" 버튼으로 교체합니다(D2 방식). `ack_message_id`에 저장된 이 메시지는 제목·유효기간 수정 및 사용 처리 시에도 in-place로 갱신됩니다. 인라인 버튼은 삭제와 달리 48시간 제한이 없습니다.
 > - **주의**: placeholder 전송 시 `reply_markup`(ReplyKeyboardMarkup 등)를 붙이면 텔레그램이 "Message can't be edited"로 편집을 거부합니다. placeholder는 반드시 `reply_markup` 없이 전송하세요. (편집 실패 시 `_fallback_completion`이 새 메시지로 대체하고 `ack_message_id`를 갱신합니다.)
+
+> [!NOTE]
+> **마지막 목록 자동 갱신**: `!미사용`/`!유효기간순`/`!이름순`/`!검색`/`!사용완료`로 조회한 마지막 목록 메시지를 `ui_state`에 저장해 두고, 사용·복구·삭제·제목/유효기간 수정·브랜드 변경·신규 등록 시 **새 메시지를 보내지 않고 그 메시지만 `edit_message_text`로 갱신**합니다. 수동 목록 명령은 항상 새 메시지를 보내 추적 대상을 교체합니다. `!임박`/`!만료`는 추적 대상이 아닙니다.
+> - 신규 등록은 `archive_job`의 in-flight 카운터로 **현재 업로드 묶음이 모두 끝난 뒤** 1.5초 뒤 1회 갱신합니다(최대 30초 워치독).
+> - 편집이 불가능하면(삭제된 메시지·48시간 초과 등) 추적만 해제하고 오류를 사용자에게 노출하지 않습니다.
+> - `!자동갱신 off`로 채팅방별 자동 갱신을 끌 수 있습니다(기본 켜짐).
 
 ---
 

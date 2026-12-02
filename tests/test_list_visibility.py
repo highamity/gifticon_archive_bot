@@ -2,7 +2,7 @@ import asyncio
 import os
 import unittest
 from datetime import date
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 os.environ.setdefault("GIFTICON_ACTIVE_CHAT_ID", "-1001234567890")
 os.environ.setdefault("GIFTICON_ARCHIVE_CHAT_ID", "-1009876543210")
@@ -11,15 +11,20 @@ try:
     from bot import (
         Gifticon,
         _fallback_completion,
+        format_list_text,
         gifticon_open_link,
         is_compact_metadata_update_request,
         is_use_request,
+        manage_auto_refresh,
         mark_as_used,
         refresh_ack_message,
+        refresh_list,
         restore_gifticon,
+        schedule_list_refresh,
         show_list,
         use_from_callback,
     )
+    from storage import ListState
 except ModuleNotFoundError as error:
     BOT_IMPORT_ERROR = str(error)
 else:
@@ -495,6 +500,178 @@ class ListVisibilityTests(unittest.TestCase):
         button = msg.sent[0][1]["reply_markup"].inline_keyboard[0][0]
         self.assertEqual(button.text, "사용")
         set_ack.assert_awaited_once_with(101, 901)
+
+    def test_show_list_tracks_last_message_for_refresh(self) -> None:
+        class TrackedMessage:
+            chat_id = -1001234567890
+
+            def __init__(self):
+                self.text = ""
+                self.kwargs = {}
+
+            async def reply_text(self, text, **kwargs):
+                self.text = text
+                self.kwargs = kwargs
+                return type("M", (), {"message_id": 500})()
+
+        records = [
+            Gifticon(1, 101, "sooner", "sooner", "available", None, None, "2026-09-01"),
+        ]
+        message = TrackedMessage()
+        set_state = AsyncMock()
+
+        with (
+            patch("bot.STORE.list", new=AsyncMock(return_value=records)),
+            patch("bot.STORE.set_list_state", new=set_state),
+            patch("bot.kst_today", return_value=date(2026, 8, 1)),
+        ):
+            asyncio.run(show_list(message, "available", sort_by="expiry"))
+
+        self.assertIn("🔄 유효기간순 1개", message.text)
+        set_state.assert_awaited_once_with(-1001234567890, 500, "expiry", "")
+
+    def test_refresh_list_edits_in_place_and_drops_used_items(self) -> None:
+        state = ListState(-1001234567890, 500, "created", "", True)
+        records = [
+            Gifticon(2, 102, "남은 쿠폰", "남은 쿠폰", "available", None, None, "2026-12-31"),
+        ]
+        bot = type("B", (), {"edit_message_text": AsyncMock()})()
+
+        with (
+            patch("bot.STORE.get_list_state", new=AsyncMock(return_value=state)),
+            patch("bot.STORE.list", new=AsyncMock(return_value=records)),
+            patch("bot.kst_today", return_value=date(2026, 12, 3)),
+        ):
+            asyncio.run(refresh_list(bot, -1001234567890))
+
+        bot.edit_message_text.assert_awaited_once()
+        kwargs = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(kwargs["message_id"], 500)
+        self.assertEqual(kwargs["chat_id"], -1001234567890)
+        self.assertIn("남은 쿠폰", kwargs["text"])
+        self.assertNotIn("사용한 쿠폰", kwargs["text"])
+        self.assertIn("미사용 1개", kwargs["text"])
+
+    def test_refresh_list_uses_same_sort_mode(self) -> None:
+        state = ListState(-1001234567890, 500, "expiry", "", True)
+        records = [
+            Gifticon(1, 101, "later", "later", "available", None, None, "2026-10-01"),
+            Gifticon(2, 102, "sooner", "sooner", "available", None, None, "2026-09-01"),
+            Gifticon(3, 103, "unknown", "unknown", "available", None, None, None),
+        ]
+        bot = type("B", (), {"edit_message_text": AsyncMock()})()
+
+        with (
+            patch("bot.STORE.get_list_state", new=AsyncMock(return_value=state)),
+            patch("bot.STORE.list", new=AsyncMock(return_value=records)),
+            patch("bot.kst_today", return_value=date(2026, 8, 1)),
+        ):
+            asyncio.run(refresh_list(bot, -1001234567890))
+
+        text = bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("🔄 유효기간순 3개", text)
+        self.assertLess(text.index("1. sooner"), text.index("2. later"))
+        self.assertLess(text.index("2. later"), text.index("3. unknown"))
+
+    def test_refresh_list_skips_when_auto_refresh_off(self) -> None:
+        state = ListState(-1001234567890, 500, "created", "", False)
+        bot = type("B", (), {"edit_message_text": AsyncMock()})()
+
+        with patch("bot.STORE.get_list_state", new=AsyncMock(return_value=state)):
+            asyncio.run(refresh_list(bot, -1001234567890))
+
+        bot.edit_message_text.assert_not_awaited()
+
+    def test_refresh_list_clears_state_when_message_cannot_be_edited(self) -> None:
+        from telegram.error import BadRequest
+
+        state = ListState(-1001234567890, 500, "created", "", True)
+        bot = type(
+            "B",
+            (),
+            {"edit_message_text": AsyncMock(side_effect=BadRequest("Message can't be edited"))},
+        )()
+        clear = AsyncMock()
+
+        with (
+            patch("bot.STORE.get_list_state", new=AsyncMock(return_value=state)),
+            patch("bot.STORE.list", new=AsyncMock(return_value=[])),
+            patch("bot.STORE.clear_list_state", new=clear),
+        ):
+            asyncio.run(refresh_list(bot, -1001234567890))
+
+        clear.assert_awaited_once_with(-1001234567890)
+
+    def test_refresh_list_ignores_not_modified(self) -> None:
+        from telegram.error import BadRequest
+
+        state = ListState(-1001234567890, 500, "created", "", True)
+        bot = type(
+            "B",
+            (),
+            {"edit_message_text": AsyncMock(side_effect=BadRequest("Message is not modified"))},
+        )()
+        clear = AsyncMock()
+
+        with (
+            patch("bot.STORE.get_list_state", new=AsyncMock(return_value=state)),
+            patch("bot.STORE.list", new=AsyncMock(return_value=[])),
+            patch("bot.STORE.clear_list_state", new=clear),
+        ):
+            asyncio.run(refresh_list(bot, -1001234567890))
+
+        clear.assert_not_awaited()
+
+    def test_format_list_text_reports_empty_list(self) -> None:
+        self.assertIn("미사용 기프티콘이 없습니다", format_list_text([], "created"))
+        self.assertIn("사용 완료 기프티콘이 없습니다", format_list_text([], "used"))
+
+    def test_scheduled_refresh_coalesces_rapid_changes(self) -> None:
+        bot = type("B", (), {})()
+
+        async def scenario() -> list[int]:
+            calls: list[int] = []
+
+            async def fake_refresh(_bot, chat_id):
+                calls.append(chat_id)
+
+            with patch("bot.refresh_list", new=fake_refresh):
+                schedule_list_refresh(bot, 0.01)
+                schedule_list_refresh(bot, 0.01)
+                await asyncio.sleep(0.1)
+            return calls
+
+        calls = asyncio.run(scenario())
+        # Two schedules coalesce into one pass over the two tracked chats.
+        self.assertEqual(len(calls), 2)
+
+    def test_manage_auto_refresh_toggles_state(self) -> None:
+        class DummyMsg:
+            def __init__(self):
+                self.text = ""
+
+            async def reply_text(self, text, **kwargs):
+                self.text = text
+
+        set_auto = AsyncMock()
+        msg = DummyMsg()
+
+        with (
+            patch("bot.STORE.set_auto_refresh", new=set_auto),
+            patch("bot.STORE.get_list_state", new=AsyncMock(return_value=None)),
+        ):
+            asyncio.run(manage_auto_refresh(msg, -1001234567890, "off"))
+            self.assertIn("껐습니다", msg.text)
+            asyncio.run(manage_auto_refresh(msg, -1001234567890, "on"))
+            self.assertIn("켰습니다", msg.text)
+
+        self.assertEqual(
+            set_auto.await_args_list,
+            [
+                call(-1001234567890, False),
+                call(-1001234567890, True),
+            ],
+        )
 
 
 if __name__ == "__main__":

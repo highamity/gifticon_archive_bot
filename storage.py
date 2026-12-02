@@ -31,6 +31,21 @@ class NotificationSettings:
     send_time: str
 
 
+@dataclass(frozen=True)
+class ListState:
+    """The last list message the bot sent in a chat.
+
+    ``mode`` is one of ``created``, ``expiry``, ``name``, ``search`` or
+    ``used``; it is re-rendered in place whenever the data changes.
+    """
+
+    chat_id: int
+    message_id: int | None
+    mode: str
+    query: str
+    auto_refresh: bool
+
+
 class GifticonStore:
     def __init__(self, db_path: Path) -> None:
         self._path = db_path
@@ -93,6 +108,18 @@ class GifticonStore:
                     CREATE TABLE IF NOT EXISTS custom_brands (
                         name TEXT PRIMARY KEY,
                         created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ui_state (
+                        chat_id INTEGER PRIMARY KEY,
+                        list_message_id INTEGER,
+                        list_mode TEXT NOT NULL DEFAULT 'created',
+                        list_query TEXT NOT NULL DEFAULT '',
+                        auto_refresh INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                     )
                     """
                 )
@@ -445,6 +472,92 @@ class GifticonStore:
                         send_time = excluded.send_time
                     """,
                     (int(enabled), days, send_time),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def get_list_state(self, chat_id: int) -> ListState | None:
+        return await asyncio.to_thread(self._get_list_state_sync, chat_id)
+
+    def _get_list_state_sync(self, chat_id: int) -> ListState | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM ui_state WHERE chat_id = ?", (chat_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return None
+        return ListState(
+            chat_id=int(row["chat_id"]),
+            message_id=int(row["list_message_id"]) if row["list_message_id"] else None,
+            mode=str(row["list_mode"]),
+            query=str(row["list_query"]),
+            auto_refresh=bool(row["auto_refresh"]),
+        )
+
+    async def set_list_state(
+        self, chat_id: int, message_id: int, mode: str, query: str = ""
+    ) -> None:
+        await asyncio.to_thread(self._set_list_state_sync, chat_id, message_id, mode, query)
+
+    def _set_list_state_sync(
+        self, chat_id: int, message_id: int, mode: str, query: str
+    ) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO ui_state (chat_id, list_message_id, list_mode, list_query)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        list_message_id = excluded.list_message_id,
+                        list_mode = excluded.list_mode,
+                        list_query = excluded.list_query,
+                        updated_at = datetime('now')
+                    """,
+                    (chat_id, message_id, mode, query),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def clear_list_state(self, chat_id: int) -> None:
+        await asyncio.to_thread(self._clear_list_state_sync, chat_id)
+
+    def _clear_list_state_sync(self, chat_id: int) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE ui_state SET list_message_id = NULL, updated_at = datetime('now') "
+                    "WHERE chat_id = ?",
+                    (chat_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def set_auto_refresh(self, chat_id: int, enabled: bool) -> None:
+        await asyncio.to_thread(self._set_auto_refresh_sync, chat_id, enabled)
+
+    def _set_auto_refresh_sync(self, chat_id: int, enabled: bool) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO ui_state (chat_id, auto_refresh)
+                    VALUES (?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        auto_refresh = excluded.auto_refresh,
+                        updated_at = datetime('now')
+                    """,
+                    (chat_id, int(enabled)),
                 )
                 conn.commit()
             finally:

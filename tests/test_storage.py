@@ -53,6 +53,30 @@ class GifticonStoreTests(unittest.TestCase):
                 self.assertEqual(settings.days, 14)
                 self.assertEqual(settings.send_time, "08:30")
 
+                # Last list message state (edited in place on data changes)
+                self.assertIsNone(await store.get_list_state(-100))
+                await store.set_list_state(-100, 500, "expiry", "")
+                state = await store.get_list_state(-100)
+                self.assertEqual(state.message_id, 500)
+                self.assertEqual(state.mode, "expiry")
+                self.assertEqual(state.query, "")
+                self.assertTrue(state.auto_refresh)
+
+                await store.set_auto_refresh(-100, False)
+                state = await store.get_list_state(-100)
+                self.assertFalse(state.auto_refresh)
+                self.assertEqual(state.message_id, 500)
+
+                await store.set_list_state(-100, 501, "search", "스타벅스")
+                state = await store.get_list_state(-100)
+                self.assertFalse(state.auto_refresh)
+                self.assertEqual(state.message_id, 501)
+                self.assertEqual(state.mode, "search")
+                self.assertEqual(state.query, "스타벅스")
+
+                await store.clear_list_state(-100)
+                self.assertIsNone((await store.get_list_state(-100)).message_id)
+
             asyncio.run(scenario())
 
 

@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import unicodedata
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -31,7 +32,7 @@ try:
 except ImportError:
     LinkPreviewOptions = None
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from storage import Gifticon, GifticonStore
@@ -52,6 +53,12 @@ NOTIFICATION_JOB_NAME = "daily-expiry-notice"
 # transaction (copy -> download/OCR -> DB -> acknowledgement) serialized so
 # concurrent album updates cannot interfere with one another.
 ARCHIVE_SEMAPHORE = asyncio.Semaphore(1)
+# The last list message is edited in place when data changes (no re-send).
+# User actions are reflected almost immediately; archive additions wait until
+# the current batch of uploads/OCR work has finished.
+LIST_REFRESH_AFTER_ACTION = 0.8
+LIST_REFRESH_AFTER_ADD = 1.5
+LIST_REFRESH_MAX_WAIT = 30.0
 
 DEFAULT_DB = Path(__file__).resolve().parent / "gifticons.db"
 STORE = GifticonStore(Path(os.environ.get("GIFTICON_DB_PATH", str(DEFAULT_DB))))
@@ -458,12 +465,14 @@ async def manage_brand(msg, chat_id: int, command: str, argument: str) -> None:
             await msg.reply_text(f"이미 등록된 브랜드입니다: {name}")
             return
         CUSTOM_BRANDS.add(name)
+        schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
         await msg.reply_text(f"브랜드를 추가했습니다: {name}")
     elif command == "!브랜드삭제":
         if not await STORE.remove_brand(name):
             await msg.reply_text(f"등록된 브랜드가 아닙니다: {name}")
             return
         CUSTOM_BRANDS.discard(name)
+        schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
         await msg.reply_text(f"브랜드를 삭제했습니다: {name}")
 
 
@@ -490,7 +499,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "!임박 [일수] / !만료 / !삭제 / !사용완료삭제 확인 / !초기화 확인\n\n"
             "이력 방에서 !브랜드추가 <이름> / !브랜드목록 / !브랜드삭제 <이름>으로 자동 요약 브랜드를 관리합니다.\n\n"
             "목록·검색·임박 알림의 '열기' 링크를 누르면 원본 메시지로 이동합니다.\n"
-            "기본 목록과 검색에는 만료된 기프티콘이 표시되지 않으며, !만료에서 확인할 수 있습니다.\n\n"
+            "기본 목록과 검색에는 만료된 기프티콘이 표시되지 않으며, !만료에서 확인할 수 있습니다.\n"
+            "마지막으로 조회한 목록은 사용·복구·삭제·신규 등록 시 자동으로 갱신됩니다(!자동갱신 on/off).\n\n"
             "기프티콘에 답장해 유효기간 YYYY-MM-DD 또는 M/D 입력: 유효기간 수정\n\n"
             "기프티콘에 답장해 제목 새 제목 입력: 목록 제목 수정\n\n"
             "관리용 명령은 사용 방 또는 이력 방에서만 동작합니다.",
@@ -562,6 +572,66 @@ async def cmd_chat_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(f"이 채팅 ID: {chat.id}")
 
 
+_ARCHIVE_INFLIGHT = 0
+_ARCHIVE_ADDED = False
+_ARCHIVE_WATCHDOG: asyncio.Task | None = None
+
+
+@asynccontextmanager
+async def archive_job(bot):
+    """Serialize the archive pipeline and coalesce list refreshes.
+
+    The in-flight counter makes the list refresh wait until every photo in a
+    batch has been archived, instead of firing between individual uploads.
+    """
+    global _ARCHIVE_INFLIGHT
+    _ARCHIVE_INFLIGHT += 1
+    try:
+        async with ARCHIVE_SEMAPHORE:
+            yield
+    finally:
+        _ARCHIVE_INFLIGHT = max(0, _ARCHIVE_INFLIGHT - 1)
+        if _ARCHIVE_INFLIGHT == 0 and _ARCHIVE_ADDED:
+            _finish_archive_refresh(bot)
+
+
+def mark_archived(bot) -> None:
+    """Remember that at least one gifticon was archived in this batch."""
+    global _ARCHIVE_ADDED, _ARCHIVE_WATCHDOG
+    if _ARCHIVE_ADDED:
+        return
+    _ARCHIVE_ADDED = True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _ARCHIVE_WATCHDOG = loop.create_task(_archive_refresh_watchdog(bot))
+
+
+def _finish_archive_refresh(bot) -> None:
+    global _ARCHIVE_ADDED, _ARCHIVE_WATCHDOG
+    _ARCHIVE_ADDED = False
+    watchdog = _ARCHIVE_WATCHDOG
+    _ARCHIVE_WATCHDOG = None
+    if watchdog is not None and not watchdog.done():
+        try:
+            if watchdog is not asyncio.current_task():
+                watchdog.cancel()
+        except RuntimeError:
+            watchdog.cancel()
+    schedule_list_refresh(bot, LIST_REFRESH_AFTER_ADD)
+
+
+async def _archive_refresh_watchdog(bot) -> None:
+    """Force a refresh if an archive job hangs (safety net)."""
+    try:
+        await asyncio.sleep(LIST_REFRESH_MAX_WAIT)
+    except asyncio.CancelledError:
+        return
+    if _ARCHIVE_ADDED:
+        _finish_archive_refresh(bot)
+
+
 async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
@@ -586,7 +656,7 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     ack_message_id = placeholder.message_id
 
-    async with ARCHIVE_SEMAPHORE:
+    async with archive_job(context.bot):
         try:
             copied = await context.bot.copy_message(
                 chat_id=ARCHIVE_CHAT_ID,
@@ -608,6 +678,7 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 expiry.isoformat() if expiry else None,
                 ack_message_id,
             )
+            mark_archived(context.bot)
         except TelegramError:
             logger.exception("Could not archive message %s", msg.message_id)
             try:
@@ -688,6 +759,8 @@ async def on_management_message(update: Update, context: ContextTypes.DEFAULT_TY
         await show_list(msg, "available", sort_by="expiry")
     elif command == "!이름순":
         await show_list(msg, "available", sort_by="name")
+    elif command == "!자동갱신":
+        await manage_auto_refresh(msg, chat.id, argument)
     elif command == "!사용완료":
         await show_list(msg, "used")
     elif command == "!사용완료삭제":
@@ -783,6 +856,7 @@ async def force_delete(msg, chat_id: int, context: ContextTypes.DEFAULT_TYPE) ->
     if not await STORE.delete(gifticon.source_message_id):
         await msg.reply_text("DB 항목을 삭제하지 못했습니다.")
         return
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
     deleted_messages = []
     for target_chat, message_id in (
         (ARCHIVE_CHAT_ID, gifticon.archive_message_id),
@@ -841,6 +915,7 @@ async def delete_selected(update: Update, context: ContextTypes.DEFAULT_TYPE, so
         await query.answer("DB 항목을 삭제하지 못했습니다.", show_alert=True)
         await query.edit_message_text("❌ DB 항목을 삭제하지 못했습니다.")
         return
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
     deleted_messages = []
     for target_chat, message_id in (
         (ARCHIVE_CHAT_ID, gifticon.archive_message_id),
@@ -867,6 +942,7 @@ async def reset_store(msg, chat_id: int, argument: str) -> None:
         await msg.reply_text("개발용 전체 초기화: !초기화 확인")
         return
     count = await STORE.clear()
+    schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(
         f"DB의 기프티콘 목록 {count}개를 초기화했습니다. "
         "이력 방의 Telegram 메시지는 삭제하지 않았습니다."
@@ -921,6 +997,7 @@ async def delete_used_all(msg, chat_id: int, argument: str, context: ContextType
                 telegram_deleted += 1
             except TelegramError:
                 pass
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(
         f"사용 완료 기프티콘 {deleted}개를 DB에서 삭제했습니다. "
         f"관련 Telegram 메시지는 {telegram_deleted}개 삭제했습니다."
@@ -955,6 +1032,7 @@ async def update_expiry(msg, chat_id: int, argument: str) -> None:
     updated = await STORE.get_by_source(gifticon.source_message_id)
     if updated is not None:
         await refresh_ack_message(msg.get_bot(), updated)
+    schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(f"유효기간을 {expiry.isoformat() if expiry else '미인식'}으로 수정했습니다.")
 
 
@@ -986,6 +1064,7 @@ async def update_title(msg, chat_id: int, argument: str) -> None:
     updated = await STORE.get_by_source(gifticon.source_message_id)
     if updated is not None:
         await refresh_ack_message(msg.get_bot(), updated)
+    schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(f"목록 제목을 {title or '자동 요약'}으로 수정했습니다.")
 
 
@@ -1031,6 +1110,7 @@ async def update_compact_metadata(msg, chat_id: int, raw: str) -> None:
     updated = await STORE.get_by_source(gifticon.source_message_id)
     if updated is not None:
         await refresh_ack_message(msg.get_bot(), updated)
+    schedule_list_refresh(msg.get_bot(), LIST_REFRESH_AFTER_ACTION)
     if match is None:
         await msg.reply_text(f"목록 제목을 '{title}'로 수정했습니다.")
         return
@@ -1073,6 +1153,7 @@ async def mark_as_used(msg, context: ContextTypes.DEFAULT_TYPE) -> None:
     await refresh_ack_message(
         context.bot, replace(gifticon, status="used", used_by=used_by)
     )
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(f"사용 처리했습니다: {label}")
 
 
@@ -1128,6 +1209,7 @@ async def use_from_callback(query, context: ContextTypes.DEFAULT_TYPE, source_id
         )
     except TelegramError:
         logger.warning("Could not update completion message %s", source_id)
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
 
 
 async def _original_message_exists(context: ContextTypes.DEFAULT_TYPE, source_id: int) -> bool:
@@ -1212,11 +1294,36 @@ async def restore_gifticon(msg, chat_id: int, context: ContextTypes.DEFAULT_TYPE
         )
     except TelegramError:
         logger.exception("Could not log restore for %s", gifticon.source_message_id)
+    schedule_list_refresh(context.bot, LIST_REFRESH_AFTER_ACTION)
     await msg.reply_text(note)
 
 
-async def show_list(msg, status: str | None, query: str = "", sort_by: str = "created") -> None:
+def list_mode(status: str | None, query: str, sort_by: str) -> str:
+    """Map a list request to the mode stored for in-place refreshes."""
     status = status or "available"
+    if status == "used":
+        return "used"
+    if query:
+        return "search"
+    if sort_by in {"expiry", "name"}:
+        return sort_by
+    return "created"
+
+
+def list_mode_label(mode: str, query: str = "") -> str:
+    if mode == "expiry":
+        return "유효기간순"
+    if mode == "name":
+        return "이름순"
+    if mode == "used":
+        return "사용완료"
+    if mode == "search":
+        return f"'{html.escape(query)}' 검색" if query else "검색"
+    return "미사용"
+
+
+async def fetch_list_records(mode: str, query: str = "") -> list[Gifticon]:
+    status = "used" if mode == "used" else "available"
     records = await STORE.list(status=status, query=query)
     # The normal unused list and search should only contain usable gifticons.
     # Expired entries remain accessible through !만료 (/expired).
@@ -1227,7 +1334,7 @@ async def show_list(msg, status: str | None, query: str = "", sort_by: str = "cr
             for item in records
             if (expiry := gifticon_expiry(item)) is None or expiry >= today
         ]
-    if sort_by == "expiry":
+    if mode == "expiry":
         # 유효기간 오름차순. 유효기간이 인식되지 않은 항목은 맨 뒤로 보낸다.
         records.sort(
             key=lambda item: (
@@ -1235,7 +1342,7 @@ async def show_list(msg, status: str | None, query: str = "", sort_by: str = "cr
                 gifticon_expiry(item) or date.max,
             )
         )
-    elif sort_by == "name":
+    elif mode == "name":
         # 표시되는 요약 문자열 기준 오름차순 (가나다순).
         # 목록에 보이는 값과 정렬 기준을 일치시켜 혼란을 막는다.
         records.sort(
@@ -1244,10 +1351,19 @@ async def show_list(msg, status: str | None, query: str = "", sort_by: str = "cr
             ).lower()
         )
     # "created"는 storage에서 이미 created_at DESC로 정렬되어 온다.
+    return records
+
+
+def format_list_text(records: list[Gifticon], mode: str, query: str = "") -> str:
+    label = list_mode_label(mode, query)
     if not records:
-        await msg.reply_text("조건에 맞는 기프티콘이 없습니다.")
-        return
-    lines = [f"{len(records)}개 기프티콘"]
+        if mode == "used":
+            return "🔄 사용 완료 기프티콘이 없습니다."
+        if mode == "search":
+            return "조건에 맞는 기프티콘이 없습니다."
+        return "🔄 미사용 기프티콘이 없습니다."
+    now = datetime.now(KST).strftime("%H:%M")
+    lines = [f"🔄 {label} {len(records)}개 · {now} 갱신"]
     for index, item in enumerate(records[:50], start=1):
         # Unused entries are the common case, so no per-line status prefix.
         # Only used entries need a marker, carrying who used them.
@@ -1262,11 +1378,121 @@ async def show_list(msg, status: str | None, query: str = "", sort_by: str = "cr
         lines.append(f"{index}. {marker}{summary}{open_link}")
     if len(records) > 50:
         lines.append(f"… 나머지 {len(records) - 50}개는 검색으로 좁혀 보세요.")
-    await msg.reply_text(
-        "\n".join(lines),
+    return "\n".join(lines)
+
+
+async def show_list(msg, status: str | None, query: str = "", sort_by: str = "created") -> None:
+    mode = list_mode(status, query, sort_by)
+    records = await fetch_list_records(mode, query)
+    sent = await msg.reply_text(
+        format_list_text(records, mode, query),
         parse_mode=ParseMode.HTML,
         **no_preview_kwargs(),
     )
+    # A manual command always starts a new list message; later data changes
+    # edit that message in place instead of sending another one.
+    skip_pending_list_refresh()
+    chat_id = getattr(msg, "chat_id", None)
+    message_id = getattr(sent, "message_id", None)
+    if chat_id is None or message_id is None:
+        return
+    try:
+        await STORE.set_list_state(chat_id, message_id, mode, query)
+    except Exception:
+        logger.exception("Could not store list state for chat %s", chat_id)
+
+
+_LIST_REFRESH_GENERATION = 0
+_LIST_REFRESH_TASK: asyncio.Task | None = None
+_LIST_REFRESH_LOCK = asyncio.Lock()
+
+
+def skip_pending_list_refresh() -> None:
+    """Invalidate a scheduled refresh (a manual list is already current)."""
+    global _LIST_REFRESH_GENERATION
+    _LIST_REFRESH_GENERATION += 1
+
+
+def schedule_list_refresh(bot, delay: float) -> None:
+    """Edit the last list message shortly, coalescing rapid changes."""
+    global _LIST_REFRESH_GENERATION, _LIST_REFRESH_TASK
+    if bot is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _LIST_REFRESH_GENERATION += 1
+    generation = _LIST_REFRESH_GENERATION
+    _LIST_REFRESH_TASK = loop.create_task(_delayed_list_refresh(bot, generation, delay))
+
+
+async def _delayed_list_refresh(bot, generation: int, delay: float) -> None:
+    try:
+        await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+        return
+    if generation != _LIST_REFRESH_GENERATION:
+        return
+    async with _LIST_REFRESH_LOCK:
+        if generation != _LIST_REFRESH_GENERATION:
+            return
+        for chat_id in (ACTIVE_CHAT_ID, ARCHIVE_CHAT_ID):
+            try:
+                await refresh_list(bot, chat_id)
+            except Exception:
+                logger.exception("Could not refresh list in chat %s", chat_id)
+
+
+async def refresh_list(bot, chat_id: int) -> None:
+    """Re-render the stored list message in place (never sends a new one)."""
+    state = await STORE.get_list_state(chat_id)
+    if state is None or state.message_id is None or not state.auto_refresh:
+        return
+    records = await fetch_list_records(state.mode, state.query)
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=state.message_id,
+            text=format_list_text(records, state.mode, state.query),
+            parse_mode=ParseMode.HTML,
+            **no_preview_kwargs(),
+        )
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        logger.warning(
+            "Could not edit list message %s in chat %s: %s",
+            state.message_id,
+            chat_id,
+            exc,
+        )
+        await STORE.clear_list_state(chat_id)
+    except TelegramError as exc:
+        logger.warning(
+            "Could not edit list message %s in chat %s: %s",
+            state.message_id,
+            chat_id,
+            exc,
+        )
+        await STORE.clear_list_state(chat_id)
+
+
+async def manage_auto_refresh(msg, chat_id: int, argument: str) -> None:
+    """Toggle automatic in-place refreshes of the last list message."""
+    value = argument.strip().lower()
+    if value in {"on", "켜기", "켬", "1"}:
+        await STORE.set_auto_refresh(chat_id, True)
+        await msg.reply_text("자동 갱신을 켰습니다. 마지막 목록 메시지가 최신 상태로 유지됩니다.")
+        return
+    if value in {"off", "끄기", "끔", "0"}:
+        await STORE.set_auto_refresh(chat_id, False)
+        skip_pending_list_refresh()
+        await msg.reply_text("자동 갱신을 껐습니다. 목록은 명령으로 다시 조회할 수 있습니다.")
+        return
+    state = await STORE.get_list_state(chat_id)
+    current = "꺼짐" if state is not None and not state.auto_refresh else "켜짐"
+    await msg.reply_text(f"자동 갱신: {current}\n사용법: !자동갱신 on / off")
 
 
 async def show_expiring(msg, days: int, include_expired: bool) -> None:
