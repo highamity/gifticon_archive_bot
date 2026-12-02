@@ -1489,7 +1489,18 @@ def main() -> None:
     if not token:
         logger.error("Set TELEGRAM_BOT_TOKEN in the environment or .env file.")
         sys.exit(1)
-    app = Application.builder().token(token).post_init(post_init).build()
+    # concurrent_updates lets each incoming photo start its handler (and send
+    # the "인식 중…" placeholder) immediately, instead of waiting for the
+    # previous photo's OCR to finish. Heavy work stays serialized by
+    # ARCHIVE_SEMAPHORE/OCR_SEMAPHORE, so this only removes the head-of-line
+    # block on the placeholder, not the CPU load.
+    app = (
+        Application.builder()
+        .token(token)
+        .post_init(post_init)
+        .concurrent_updates(8)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("chatid", cmd_chat_id))

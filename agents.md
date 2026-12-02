@@ -53,6 +53,7 @@
    - 일반 사진(`photo`), 문서(`document`), GIF(`animation`), 비디오(`video`), 일반 텍스트(`text`)를 감지.
    - `ACTIVE_CHAT_ID`에서 온 경우만 이력 방(`ARCHIVE_CHAT_ID`)으로 `copy_message` 수행.
    - OCR 처리 및 만료일 파싱 후 DB에 `available` 상태로 등록.
+   - 수신 즉시 "⏳ 인식 중…" placeholder를 전송하고 OCR 완료 후 in-place 편집(D2). `concurrent_updates(8)`로 핸들러를 동시 시작시켜 여러 장을 연속 전송해도 placeholder가 즉시 전송되며, 무거운 OCR·복사는 `ARCHIVE_SEMAPHORE(1)`/`OCR_SEMAPHORE(1)`로 직렬화된다.
 
 ### 2.3 OCR 및 텍스트 파싱 파이프라인
 
