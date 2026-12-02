@@ -10,6 +10,7 @@ os.environ.setdefault("GIFTICON_ARCHIVE_CHAT_ID", "-1009876543210")
 try:
     from bot import (
         Gifticon,
+        _fallback_completion,
         gifticon_open_link,
         is_compact_metadata_update_request,
         is_use_request,
@@ -459,6 +460,41 @@ class ListVisibilityTests(unittest.TestCase):
         asyncio.run(refresh_ack_message(bot, item))
 
         bot.edit_message_text.assert_not_awaited()
+
+    def test_fallback_completion_sends_new_message_and_updates_ack(self) -> None:
+        class DummyPlaceholder:
+            message_id = 900
+
+            def __init__(self):
+                self.deleted = False
+
+            async def delete(self):
+                self.deleted = True
+
+        class DummyMsg:
+            def __init__(self):
+                self.sent = []
+
+            async def reply_text(self, text, **kwargs):
+                self.sent.append((text, kwargs))
+                return type("M", (), {"message_id": 901})()
+
+        item = Gifticon(
+            101, 1, "스타벅스 카페아메리카노", "스타벅스 카페아메리카노",
+            "available", None, None, "2026-09-14", 900,
+        )
+        placeholder = DummyPlaceholder()
+        msg = DummyMsg()
+
+        with patch("bot.STORE.set_ack_message_id", new=AsyncMock(return_value=True)) as set_ack:
+            asyncio.run(_fallback_completion(msg, placeholder, item))
+
+        self.assertTrue(placeholder.deleted)
+        self.assertEqual(len(msg.sent), 1)
+        self.assertIn("보관했습니다", msg.sent[0][0])
+        button = msg.sent[0][1]["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.text, "✅ 사용 완료")
+        set_ack.assert_awaited_once_with(101, 901)
 
 
 if __name__ == "__main__":

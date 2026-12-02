@@ -576,8 +576,11 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # Send an immediate placeholder so the user gets instant feedback and the
     # message order is preserved even when several gifticons arrive at once.
     # The OCR result later replaces this message in place (D2).
+    # NB: no reply_markup here — a message carrying a ReplyKeyboardMarkup
+    # cannot be edited ("Message can't be edited"), which would break the
+    # in-place update below. The persistent main keyboard is set by /start.
     try:
-        placeholder = await msg.reply_text("⏳ 인식 중…", reply_markup=MAIN_KEYBOARD)
+        placeholder = await msg.reply_text("⏳ 인식 중…")
     except TelegramError:
         logger.exception("Could not send recognition placeholder for %s", msg.message_id)
         return
@@ -625,7 +628,27 @@ async def archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=build_use_keyboard(gifticon),
             )
         except TelegramError:
+            # Editing can still fail (e.g. "Message can't be edited"). Fall
+            # back to a fresh message so the user always sees the result.
             logger.exception("Could not finalize completion message %s", msg.message_id)
+            await _fallback_completion(msg, placeholder, gifticon)
+
+
+async def _fallback_completion(msg, placeholder, gifticon: Gifticon) -> None:
+    """Send the completion message anew when editing the placeholder fails."""
+    try:
+        await placeholder.delete()
+    except TelegramError:
+        logger.warning("Could not delete placeholder %s", placeholder.message_id)
+    try:
+        sent = await msg.reply_text(
+            completion_text(gifticon),
+            reply_markup=build_use_keyboard(gifticon),
+        )
+    except TelegramError:
+        logger.exception("Could not send fallback completion for %s", msg.message_id)
+        return
+    await STORE.set_ack_message_id(gifticon.source_message_id, sent.message_id)
 
 
 async def on_management_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

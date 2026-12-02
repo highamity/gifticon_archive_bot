@@ -194,6 +194,22 @@ class GifticonStore:
             finally:
                 conn.close()
 
+    async def set_ack_message_id(self, source_id: int, ack_message_id: int | None) -> bool:
+        return await asyncio.to_thread(self._set_ack_message_id_sync, source_id, ack_message_id)
+
+    def _set_ack_message_id_sync(self, source_id: int, ack_message_id: int | None) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE gifticons SET ack_message_id = ? WHERE source_message_id = ?",
+                    (ack_message_id, source_id),
+                )
+                conn.commit()
+                return cur.rowcount == 1
+            finally:
+                conn.close()
+
     async def delete(self, source_id: int) -> bool:
         return await asyncio.to_thread(self._delete_sync, source_id)
 

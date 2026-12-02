@@ -157,6 +157,7 @@ gifticon_archive_bot/
 
 > [!NOTE]
 > 기프티콘 수신 시 즉시 "⏳ 인식 중…" placeholder를 전송해 순서를 보장하고, OCR 완료 후 그 메시지를 `edit_message_text`로 인식 결과 + 인라인 "✅ 사용 완료" 버튼으로 교체합니다(D2 방식). `ack_message_id`에 저장된 이 메시지는 제목·유효기간 수정 및 사용 처리 시에도 in-place로 갱신됩니다. 인라인 버튼은 삭제와 달리 48시간 제한이 없습니다.
+> - **주의**: placeholder 전송 시 `reply_markup`(ReplyKeyboardMarkup 등)를 붙이면 텔레그램이 "Message can't be edited"로 편집을 거부합니다. placeholder는 반드시 `reply_markup` 없이 전송하세요. (편집 실패 시 `_fallback_completion`이 새 메시지로 대체하고 `ack_message_id`를 갱신합니다.)
 
 ---
 
