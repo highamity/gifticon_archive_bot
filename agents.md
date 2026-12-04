@@ -228,6 +228,7 @@ python -m unittest discover -s tests
 
 > [!IMPORTANT]
 > 검증(컴파일·테스트) 통과 후 **반드시 `git commit` + `git push origin main`까지 수행**해야 NAS 컨테이너에 반영됩니다. 푸시 누락은 "NAS에 변경이 반영 안 됨"의 가장 흔한 원인이므로, 작업 완료 시 푸시 여부를 항상 확인하십시오.
+> 푸시 후 실제 반영은 `.\scripts\deploy.ps1`로 수행합니다. `.env`만 바꾼 경우 커밋이 그대로여도 `-Force`로 재시작해야 반영되며, 배포 후에는 `docker ps`/로그로 `Up` 상태와 폴링 시작을 확인하십시오.
 
 ### 7.3 보안 주의사항
 - 실제 토큰(`TELEGRAM_BOT_TOKEN`), 채팅 ID, 개인 기프티콘 정보가 포함된 `.db` 파일 및 `.env` 파일은 절대 Git 커밋에 포함시키지 마십시오.
