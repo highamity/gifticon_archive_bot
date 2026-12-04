@@ -7,6 +7,7 @@
 > 따라서 로컬에서 코드를 수정·검증한 뒤 **반드시 `git commit` + `git push origin main`까지 완료해야 NAS에 반영됩니다.** 커밋·푸시하지 않으면 NAS 컨테이너는 옛 코드를 계속 실행합니다.
 > - "수정한 내용이 NAS에 반영되지 않았다"는 원인의 **첫 번째 후보는 푸시 누락**입니다. 코드 로직을 의심하기 전에 `git log --oneline -1`로 푸시 여부를 먼저 확인하세요.
 > - NAS 반영 절차: `git pull` → `docker build` → `docker stop/rm` → `docker run`(DB는 `/data` 볼륨으로 유지). 재시작 후 하단 키보드가 옛날 것이면 사용 방에서 `/start` 1회로 갱신됩니다.
+> - **배포는 `.\scripts\deploy.ps1` 한 줄로 수행합니다.** 로컬 스크립트를 SSH(`nas` 별칭)의 stdin으로 넘겨 NAS에서 `scripts/nas_deploy.sh`를 실행하며, 커밋이 이미 배포된 상태면 아무 일도 하지 않습니다(멱등). `-Force`는 같은 커밋 재배포, `-NoCache`는 `docker build --no-cache`, `-DryRun`은 빌드까지만, `-Logs`는 NAS `deploy.log` 확인입니다. NAS 저장소 경로는 `/share/homes/highlucky/gifticon_archive_bot`, DB 볼륨은 `/share/homes/highlucky/gifticon_bot_data:/data`입니다.
 
 ---
 

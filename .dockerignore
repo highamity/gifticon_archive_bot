@@ -1,0 +1,17 @@
+# Keep the build context minimal. The Dockerfile only needs:
+# requirements.txt, bot.py, storage.py
+.git
+.gitignore
+.gitattributes
+.dockerignore
+__pycache__/
+*.py[cod]
+*.db
+.env
+*.log
+.deploy_state
+testimage/
+tests/
+scripts/
+README.md
+agents.md

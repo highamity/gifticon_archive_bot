@@ -164,6 +164,22 @@ docker run -d --name gifticon-archive-bot \
 
 Docker 실행 시 `GIFTICON_DB_PATH`를 지정하지 않으면 `/data/gifticons.db`를 사용합니다.
 
+### 원클릭 배포 (NAS)
+
+Windows 개발 PC에서 `origin/main`을 NAS 컨테이너에 반영하려면:
+
+```powershell
+.\scripts\deploy.ps1            # origin/main이 바뀐 경우에만 pull + build + 재시작
+.\scripts\deploy.ps1 -Force     # 같은 커밋이어도 재빌드/재시작
+.\scripts\deploy.ps1 -NoCache   # docker build --no-cache
+.\scripts\deploy.ps1 -DryRun    # pull + build까지만 (컨테이너 유지)
+.\scripts\deploy.ps1 -Logs      # NAS deploy.log 최근 60줄
+```
+
+- SSH 별칭 `nas`가 필요합니다(`~/.ssh/config`). 스크립트는 로컬 파일을 ssh stdin으로 전달하므로 PowerShell 인용/CRLF 문제가 없습니다.
+- NAS에서 실제로 실행되는 것은 `scripts/nas_deploy.sh`이며, `.env`를 검증한 뒤에만 기존 컨테이너를 교체하고, 실패 시 `:previous` 이미지로 롤백합니다. DB는 `/data` 볼륨에 그대로 유지됩니다.
+- 배포 후 하단 키보드가 예전 모양이면 사용 방에서 `/start`를 한 번 보내면 갱신됩니다.
+
 ## 제한 및 참고사항
 
 - OCR은 캡션이 없는 이미지에 실행됩니다. 전체 인식에서 유효기간을 찾지 못하면 하단을 확대해 날짜만 한 번 더 인식하고, 그래도 없으면 RapidOCR(숫자·영문 날짜 추출용)로 마지막 시도합니다.
